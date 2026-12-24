@@ -1,19 +1,17 @@
-#include <mutex>
-#include <queue>
-#include <memory.h>
-
-#include <ros/ros.h>
-#include <sensor_msgs/PointCloud2.h>
-#include <sensor_msgs/Image.h>
-#include <std_msgs/UInt8MultiArray.h>
-#include <geometry_msgs/PoseStamped.h>
-#include <geometry_msgs/PoseArray.h>
-#include <std_srvs/Trigger.h>
-#include <image_transport/image_transport.h>
-#include <visualization_msgs/Marker.h>
-#include <visualization_msgs/MarkerArray.h>
-#include <nav_msgs/Odometry.h>
-#include <nav_msgs/Path.h>
+#pragma once
+#include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
+#include <sensor_msgs/msg/image.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/pose_array.hpp>
+#include <std_srvs/srv/trigger.hpp>
+#include <nav_msgs/msg/odometry.hpp>
+#include <planner_msgs/msg/multiple_opening_detections.hpp>
+#include <tf2_ros/buffer.hpp>
+#include <tf2_ros/transform_listener.hpp>
+#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+#include <cv_bridge/cv_bridge.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -25,21 +23,6 @@
 #include <pcl/common/pca.h>
 #include <pcl/filters/crop_box.h>
 
-#include <opencv2/core.hpp>
-#include <opencv2/highgui/highgui.hpp>
-#include <cv_bridge/cv_bridge.h>
-#include "opencv2/imgproc/imgproc.hpp"
-
-#include <eigen3/Eigen/Dense>
-
-#include <tf2_ros/transform_listener.h>
-#include <tf2_geometry_msgs/tf2_geometry_msgs.h>
-#include <tf/transform_datatypes.h>
-#include <tf/transform_listener.h>
-
-#include "planner_msgs/OpeningDetection.h"
-#include "planner_msgs/MultipleOpeningDetections.h"
-
 struct ManholeDetection
 {
 	int id;
@@ -50,37 +33,29 @@ struct ManholeDetection
 	double mean_yaw;
 };
 
-class ManholeDetector
+class ManholeDetector : public rclcpp::Node
 {
 private:
-	ros::NodeHandle nh_;
-	ros::NodeHandle nh_private_;
-
-	ros::Subscriber sub_depth_img_;
-	ros::Subscriber sub_cloud_;
-	ros::Subscriber sub_odom_;
-
-	ros::Publisher pub_contour_pcl_;
-	ros::Publisher pub_contour_centroid_;
-	ros::Publisher pub_detections_;
-	ros::Publisher pub_detections_vis_;
-	ros::Publisher pub_detection_odom_;
-	ros::Publisher pub_processed_cloud_;
-	image_transport::Publisher pub_contour_img_, pub_cropped_img_;
-
-	ros::ServiceServer srv_reset_detection_poses_;
-
-	std::shared_ptr<tf2_ros::TransformListener> tf2_listener_;
-	tf2_ros::Buffer tf_buffer_;
+    rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr sub_depth_img_;
+    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_cloud_;
+    rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr sub_odom_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_contour_pcl_;
+    rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr pub_contour_centroid_, pub_detections_vis_, pub_processed_cloud_;
+    rclcpp::Publisher<planner_msgs::msg::MultipleOpeningDetections>::SharedPtr pub_detections_;
+    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pub_detection_odom_;
+    rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr pub_contour_img_, pub_cropped_img_;
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr srv_reset_detection_poses_;
+    tf2_ros::Buffer tf_buffer_;
+    tf2_ros::TransformListener listener_;
 
 	std::vector<ManholeDetection> manhole_detections_;
 
 	bool first_detection_ = false;
 	Eigen::Vector3d first_mh_location_;
-	geometry_msgs::PoseArray detection_attempt_poses_;
+	geometry_msgs::msg::PoseArray detection_attempt_poses_;
 
 	// Point cloud buffer
-	std::vector<sensor_msgs::PointCloud2> pcl_cloud_buffer_;
+	std::vector<sensor_msgs::msg::PointCloud2> pcl_cloud_buffer_;
 	std::mutex pcl_msg_queue_mutex_;
 	std::vector<std::vector<pcl::PointXYZI>> depth_img_to_pcl_map_;
 
@@ -103,70 +78,7 @@ private:
 	bool use_px_offsets_;
 	int num_laser_beams_;
 
-	std::vector<int> px_offsets_ = {23,
-            3,
-            23,
-            3,
-            23,
-            4,
-            22,
-            4,
-            22,
-            4,
-            22,
-            4,
-            22,
-            5,
-            22,
-            5,
-            22,
-            5,
-            22,
-            5,
-            21,
-            5,
-            21,
-            5,
-            21,
-            5,
-            21,
-            5,
-            21,
-            5,
-            21,
-            5,
-            21,
-            5,
-            21,
-            5,
-            21,
-            5,
-            21,
-            5,
-            21,
-            5,
-            21,
-            4,
-            21,
-            4,
-            21,
-            4,
-            21,
-            4,
-            21,
-            3,
-            21,
-            3,
-            21,
-            3,
-            21,
-            2,
-            21,
-            2,
-            21,
-            1,
-            21,
-            0};
+	std::vector<int> px_offsets_;
 
 	void truncateYaw(double &yaw)
 	{
@@ -179,7 +91,7 @@ private:
 			yaw += 2 * M_PI;
 		}
 	}
-	
+
 	void correctDetectionYaw(double &yaw)
 	{
 		if (yaw > M_PI)
@@ -244,21 +156,15 @@ private:
 	}
 
 	Eigen::Vector3d manhole_pos;
-	nav_msgs::Odometry current_odom_;
+	nav_msgs::msg::Odometry current_odom_;
 
 public:
-	ManholeDetector(const ros::NodeHandle &nh, const ros::NodeHandle &nh_private);
+	ManholeDetector();
 
 	// Callbacks
-	void depthImgCallback(const sensor_msgs::ImageConstPtr &img);
-	void pclCallback(const sensor_msgs::PointCloud2ConstPtr &pcl_msg);
-	void odomCallback(const nav_msgs::Odometry &odom);
-	bool resetDetectionPoseList(std_srvs::Trigger::Request& req, std_srvs::Trigger::Response& res) 
-	{
-		detection_attempt_poses_.poses.clear();
-		return true;
-	}
-
+	void depthImgCallback(const sensor_msgs::msg::Image::ConstSharedPtr &img);
+	void pclCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &pcl_msg);
+	void odomCallback(const nav_msgs::msg::Odometry &odom);
 	// Core Detection
 	void detectClosedContours(cv::Mat &img, cv::Mat &out_img, std::vector<std::vector<cv::Point>> &closed_contours);
 	void filterContours(std::vector<std::vector<cv::Point>> &closed_contours, pcl::PointCloud<pcl::PointXYZ> &cloud, cv::Mat image);
@@ -266,7 +172,7 @@ public:
 	void reindexContours(std::vector<std::vector<cv::Point>> &closed_contours, std::vector<std::vector<cv::Point>> &out_contours);
 
 	// Utils
-	void findCorrespondingPointCloud(const sensor_msgs::ImageConstPtr &img, pcl::PointCloud<pcl::PointXYZ> &cloud);
+	void findCorrespondingPointCloud(const sensor_msgs::msg::Image::ConstSharedPtr &img, pcl::PointCloud<pcl::PointXYZ> &cloud);
 	double getDistance(pcl::PointXYZ pt) { return std::sqrt(pt.x * pt.x + pt.y * pt.y + pt.z * pt.z); }
 	void drawContours(cv::Mat &image, std::vector<std::vector<cv::Point>> closed_contours);
 

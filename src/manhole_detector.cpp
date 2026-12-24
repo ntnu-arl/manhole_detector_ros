@@ -1,56 +1,39 @@
+#include "manhole_detector/organized_cloud.hpp"
 #include "manhole_detector/manhole_detector.hpp"
 
-ManholeDetector::ManholeDetector(const ros::NodeHandle &nh, const ros::NodeHandle &nh_private)
-	: nh_(nh), nh_private_(nh_private)
+ManholeDetector::ManholeDetector()
+    : Node("manhole_detector_node"), tf_buffer_(get_clock()), listener_(tf_buffer_, this, true)
 {
-	// px_offsets_ = std::vector<int>(64,0);
-	
-	if (!loadParams())
-	{
-		ROS_ERROR("Cannot load params.");
-		ros::shutdown();
-	}
-
-	sub_cloud_ = nh_.subscribe<sensor_msgs::PointCloud2>("pcl_in", 10, &ManholeDetector::pclCallback, this);
-	sub_depth_img_ = nh_.subscribe<sensor_msgs::Image>("depth_img_in", 10, &ManholeDetector::depthImgCallback, this);
-	sub_odom_ = nh_.subscribe("/msf_core/odometry", 10, &ManholeDetector::odomCallback, this);
-
-	std::cout << "Subs created" << std::endl;
-
-	image_transport::ImageTransport it(nh_);
-	pub_contour_img_ = it.advertise("contour_img", 1);
-	pub_cropped_img_ = it.advertise("cropped_img", 1);
-
-	std::cout << "Img pub created" << std::endl;
-
-	pub_contour_pcl_ = nh_.advertise<sensor_msgs::PointCloud2>("contour_pcl", 1);
-	pub_contour_centroid_ = nh_.advertise<geometry_msgs::PoseArray>("contour_centroids", 1);
-	pub_detection_odom_ = nh_.advertise<nav_msgs::Odometry>("detected_locations", 1);
-
-	std::cout << "Contour pub created" << std::endl;
-
-	pub_detections_vis_ = nh_.advertise<geometry_msgs::PoseArray>("stable_detections_vis", 10);
-	pub_detections_ = nh_.advertise<planner_msgs::MultipleOpeningDetections>("stable_detections", 10);
-	// pub_detections_ = nh_.advertise<nav_msgs::Path>("stable_detections", 10);
-
-	std::cout << "Detections pub created" << std::endl;
-
-	pub_processed_cloud_ = nh_.advertise<geometry_msgs::PoseArray>("detection_attempt", 10);
-
-	srv_reset_detection_poses_ = nh_.advertiseService("reset_detection_poses",
-                           &ManholeDetector::resetDetectionPoseList, this);
-
-	tf2_listener_ = std::make_shared<tf2_ros::TransformListener>(tf_buffer_);
-
+    if (!loadParams()) throw std::invalid_argument("Invalid detector parameters");
+    const auto qos = rclcpp::SensorDataQoS().keep_last(10);
+    sub_cloud_ = create_subscription<sensor_msgs::msg::PointCloud2>("pcl_in", qos,
+        [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) { pclCallback(msg); });
+    sub_depth_img_ = create_subscription<sensor_msgs::msg::Image>("depth_img_in", qos,
+        [this](sensor_msgs::msg::Image::ConstSharedPtr msg) { depthImgCallback(msg); });
+    sub_odom_ = create_subscription<nav_msgs::msg::Odometry>("odometry", qos,
+        [this](const nav_msgs::msg::Odometry& msg) { odomCallback(msg); });
+    pub_contour_img_ = create_publisher<sensor_msgs::msg::Image>("contour_img", 1);
+    pub_cropped_img_ = create_publisher<sensor_msgs::msg::Image>("cropped_img", 1);
+    pub_contour_pcl_ = create_publisher<sensor_msgs::msg::PointCloud2>("contour_pcl", 1);
+    pub_contour_centroid_ = create_publisher<geometry_msgs::msg::PoseArray>("contour_centroids", 1);
+    pub_detection_odom_ = create_publisher<nav_msgs::msg::Odometry>("detected_locations", 1);
+    pub_detections_vis_ = create_publisher<geometry_msgs::msg::PoseArray>("stable_detections_vis", 10);
+    pub_detections_ = create_publisher<planner_msgs::msg::MultipleOpeningDetections>("stable_detections", 10);
+    pub_processed_cloud_ = create_publisher<geometry_msgs::msg::PoseArray>("detection_attempt", 10);
+    srv_reset_detection_poses_ = create_service<std_srvs::srv::Trigger>("reset_detection_poses",
+        [this](std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr res) {
+            detection_attempt_poses_.poses.clear();
+            res->success = true;
+        });
 }
 
-void ManholeDetector::findCorrespondingPointCloud(const sensor_msgs::ImageConstPtr &img, pcl::PointCloud<pcl::PointXYZ> &cloud)
+void ManholeDetector::findCorrespondingPointCloud(const sensor_msgs::msg::Image::ConstSharedPtr &img, pcl::PointCloud<pcl::PointXYZ> &cloud)
 {
 	int closest_pcl = 0;
 	int64_t min_time_diff = std::numeric_limits<int64_t>::max();
 	for (int i = 0; i < pcl_cloud_buffer_.size(); ++i)
 	{
-		int64_t diff = std::abs(((int64_t)pcl_cloud_buffer_[i].header.stamp.toNSec() - (int64_t)img->header.stamp.toNSec()));
+		int64_t diff = std::abs(rclcpp::Time(pcl_cloud_buffer_[i].header.stamp).nanoseconds() - rclcpp::Time(img->header.stamp).nanoseconds());
 		if (diff < min_time_diff)
 		{
 			min_time_diff = diff;
@@ -61,17 +44,18 @@ void ManholeDetector::findCorrespondingPointCloud(const sensor_msgs::ImageConstP
 	pcl::fromROSMsg(pcl_cloud_buffer_[closest_pcl], cloud);
 }
 
-void ManholeDetector::pclCallback(const sensor_msgs::PointCloud2ConstPtr &pcl_msg)
+void ManholeDetector::pclCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &pcl_msg)
 {
 	std::lock_guard<std::mutex> guard(pcl_msg_queue_mutex_);
+	if (pcl_msg->height > px_offsets_.size() || !manhole_detector::organizedXYZ(*pcl_msg)) return;
 	pcl_cloud_buffer_.insert(pcl_cloud_buffer_.begin(), *pcl_msg);
 	if (pcl_cloud_buffer_.size() > 10)
 	{
-		pcl_cloud_buffer_.erase(pcl_cloud_buffer_.end());
+		pcl_cloud_buffer_.pop_back();
 	}
 }
 
-void ManholeDetector::depthImgCallback(const sensor_msgs::ImageConstPtr &img)
+void ManholeDetector::depthImgCallback(const sensor_msgs::msg::Image::ConstSharedPtr &img)
 {
 	auto t1 = std::chrono::high_resolution_clock::now();
   	auto t2 = t1;
@@ -88,10 +72,19 @@ void ManholeDetector::depthImgCallback(const sensor_msgs::ImageConstPtr &img)
 	cv::Mat img_in;
 	cv::Mat depth_img;
 
-	img_in = cv_bridge::toCvCopy(img, "mono16")->image;
+	// The original helper publishes floating point metres. Preserve the
+    // range values until the same per-frame normalization as mono16 below.
+    if (img->width != corresponding_pcl.width || img->height != corresponding_pcl.height ||
+        (crop_out_rows_ && indices_to_crop_(1) >= int(img->height) - 1)) return;
+    if (img->encoding != "32FC1" && img->encoding != "mono16" && img->encoding != "16UC1") return;
+    try {
+        img_in = cv_bridge::toCvCopy(img)->image;
+    } catch (const cv_bridge::Exception& error) {
+        RCLCPP_WARN(get_logger(), "Depth image rejected: %s", error.what());
+        return;
+    }
 
-	cv::Mat img_div2(img_in.rows, img_in.cols, CV_16U);
-	img_div2 = img_in;
+	cv::Mat img_div2 = img_in;
 
 	double min = 0.0;
 	double max = 99999.0;
@@ -104,10 +97,10 @@ void ManholeDetector::depthImgCallback(const sensor_msgs::ImageConstPtr &img)
 	cv::Mat(img_div2 - min).convertTo(depth_img, CV_8U, 255.0 / (max - min));
 	cv::Mat temp;
 
-	cv::Mat contours_img(img_div2.rows, img_div2.cols, CV_8UC3), cropped_contours_img(depth_img.rows - (indices_to_crop_(1) - indices_to_crop_(0) + 1), depth_img.cols, CV_8UC3);
+	cv::Mat contours_img(img_div2.rows, img_div2.cols, CV_8UC3), cropped_contours_img(depth_img.rows - (crop_out_rows_ ? indices_to_crop_(1) - indices_to_crop_(0) + 1 : 0), depth_img.cols, CV_8UC3);
 	std::vector<std::vector<cv::Point>> detected_contours;
 
-	cv::Mat cropped_img(depth_img.rows - (indices_to_crop_(1) - indices_to_crop_(0) + 1), depth_img.cols, depth_img.type()); // extreme indices in indices_to_crop_ are to be removed as well
+	cv::Mat cropped_img(depth_img.rows - (crop_out_rows_ ? indices_to_crop_(1) - indices_to_crop_(0) + 1 : 0), depth_img.cols, depth_img.type()); // extreme indices in indices_to_crop_ are to be removed as well
 	if(crop_out_rows_)
 	{
 		cv::Mat i1, i2;
@@ -117,10 +110,10 @@ void ManholeDetector::depthImgCallback(const sensor_msgs::ImageConstPtr &img)
 
 		cv::Mat frame_mask;
 		cv::inRange(depth_img, 0, 0, frame_mask);
-		if (pub_cropped_img_.getNumSubscribers() > 0)
+		if (pub_cropped_img_->get_subscription_count() > 0)
 		{
-			sensor_msgs::Image::Ptr img_msg = cv_bridge::CvImage(img->header, "mono8", frame_mask).toImageMsg();
-			pub_cropped_img_.publish(img_msg);
+			sensor_msgs::msg::Image::SharedPtr img_msg = cv_bridge::CvImage(img->header, "mono8", frame_mask).toImageMsg();
+			pub_cropped_img_->publish(*img_msg);
 		}
 	}
 
@@ -138,13 +131,13 @@ void ManholeDetector::depthImgCallback(const sensor_msgs::ImageConstPtr &img)
 		drawContours(reindexed_contour_img, reindexed_contours);
 
 		filterContours(reindexed_contours, corresponding_pcl, depth_img);
-		if (pub_contour_img_.getNumSubscribers() > 0)
+		if (pub_contour_img_->get_subscription_count() > 0)
 		{
-			std_msgs::Header new_header;
+			std_msgs::msg::Header new_header;
 			new_header.frame_id = img->header.frame_id;
 			new_header.stamp = img->header.stamp;
-			sensor_msgs::Image::Ptr img_msg = cv_bridge::CvImage(new_header, "bgr8", reindexed_contour_img).toImageMsg();
-			pub_contour_img_.publish(img_msg);
+			sensor_msgs::msg::Image::SharedPtr img_msg = cv_bridge::CvImage(new_header, "bgr8", reindexed_contour_img).toImageMsg();
+			pub_contour_img_->publish(*img_msg);
 		}
 	}
 	else
@@ -159,17 +152,17 @@ void ManholeDetector::depthImgCallback(const sensor_msgs::ImageConstPtr &img)
 		t2 = std::chrono::high_resolution_clock::now();
 		double dt = std::chrono::duration<double, std::milli>(t2 - t1).count();
 
-		if (pub_contour_img_.getNumSubscribers() > 0)
+		if (pub_contour_img_->get_subscription_count() > 0)
 		{
-			std_msgs::Header new_header;
+			std_msgs::msg::Header new_header;
 			new_header.frame_id = img->header.frame_id;
 			new_header.stamp = img->header.stamp;
-			sensor_msgs::Image::Ptr img_msg = cv_bridge::CvImage(new_header, "bgr8", contours_img).toImageMsg();
-			pub_contour_img_.publish(img_msg);
+			sensor_msgs::msg::Image::SharedPtr img_msg = cv_bridge::CvImage(new_header, "bgr8", contours_img).toImageMsg();
+			pub_contour_img_->publish(*img_msg);
 		}
 	}
 
-	
+
 }
 
 void ManholeDetector::drawContours(cv::Mat &image, std::vector<std::vector<cv::Point>> closed_contours)
@@ -204,7 +197,7 @@ void ManholeDetector::detectClosedContours(cv::Mat &img, cv::Mat &out_img, std::
 	std::vector<cv::Vec4i> hierarchy;
 	cv::findContours(edge_extracted_img, contours, hierarchy, cv::RETR_CCOMP, cv::CHAIN_APPROX_NONE);
 
-	
+
 	for (int i = 0; i < contours.size(); i = hierarchy[i][0]) // iterate through each contour.
 	{
 		cv::Rect r = cv::boundingRect(contours[i]);
@@ -213,7 +206,7 @@ void ManholeDetector::detectClosedContours(cv::Mat &img, cv::Mat &out_img, std::
 			closed_contours.push_back(contours[i]);
 		}
 	}
-	
+
 	cv::Mat contours_only, contours_only_dilated;
 	contours_only.create(img.size(), img.type());
 	contours_only.setTo(cv::Scalar(0));
@@ -271,11 +264,11 @@ void ManholeDetector::filterContours(cv::Mat &contours_img, pcl::PointCloud<pcl:
 		}
 	}
 
-	sensor_msgs::PointCloud2 cloud_msg;
+	sensor_msgs::msg::PointCloud2 cloud_msg;
 	contour_pcl->header.frame_id = cloud.header.frame_id;
 	pcl::toROSMsg(*contour_pcl, cloud_msg);
 	cloud_msg.header.frame_id = cloud.header.frame_id;
-	pub_contour_pcl_.publish(cloud_msg);
+	pub_contour_pcl_->publish(cloud_msg);
 }
 
 void ManholeDetector::filterContours(std::vector<std::vector<cv::Point>> &closed_contours, pcl::PointCloud<pcl::PointXYZ> &cloud, cv::Mat image)
@@ -285,10 +278,10 @@ void ManholeDetector::filterContours(std::vector<std::vector<cv::Point>> &closed
 
 	int counter = 0;
 
-	geometry_msgs::PoseArray centroids;
+	geometry_msgs::msg::PoseArray centroids;
 	// centroids.header.frame_id = cloud.header.frame_id;
 	centroids.header.frame_id = "world";
-	
+
 
 	int num_manholes = 0;
 
@@ -297,34 +290,34 @@ void ManholeDetector::filterContours(std::vector<std::vector<cv::Point>> &closed
 	cv::Mat test_img = cv::Mat::zeros(cloud.height, cloud.width, CV_8U);
 
 	double total_plane_seg_time = 0.0;
-	
-	sensor_msgs::PointCloud2 in_cloud;
+
+	sensor_msgs::msg::PointCloud2 in_cloud;
 	pcl::toROSMsg(cloud, in_cloud);
 
 	double dt_t;
 	auto t1_t = std::chrono::high_resolution_clock::now();
 	auto t2_t = t1_t;
-	geometry_msgs::TransformStamped T_W_sensor;
+	geometry_msgs::msg::TransformStamped T_W_sensor;
 	bool found = true;
 	try
 	{
 		T_W_sensor = tf_buffer_.lookupTransform("world", cloud.header.frame_id,
-												in_cloud.header.stamp, ros::Duration(0.1));
+												in_cloud.header.stamp, rclcpp::Duration::from_seconds(0.1));
 	}
 	catch (tf2::TransformException &ex)
 	{
 		// ROS_WARN("%s", ex.what());
 		found = false;
-		// ros::Duration(1.0).sleep();
+		//
 	}
 	t2_t = std::chrono::high_resolution_clock::now();
 	dt_t = std::chrono::duration<double, std::milli>(t2_t - t1_t).count();
 	double transform_time = dt_t;
 	// std::cout << "Transform time: " << transform_time << "ms" << std::endl;
-	
+
 	if(!found) return;
 
-	
+
 
 
 	for (auto &contour : closed_contours)
@@ -335,7 +328,7 @@ void ManholeDetector::filterContours(std::vector<std::vector<cv::Point>> &closed
 		Eigen::Vector2i contour_centroid_2d;
 		contour_centroid_2d = Eigen::Vector2i::Zero();
 
-		pcl::PointCloud<pcl::PointXYZ>::Ptr contour_pcl(new pcl::PointCloud<pcl::PointXYZ>);		
+		pcl::PointCloud<pcl::PointXYZ>::Ptr contour_pcl(new pcl::PointCloud<pcl::PointXYZ>);
 
 		for (auto &p_orig : contour)
 		{
@@ -355,14 +348,14 @@ void ManholeDetector::filterContours(std::vector<std::vector<cv::Point>> &closed
 				continue;
 			}
 			new_y = std::min(p.y + slack_, (int)cloud.height - 1);
-			new_x = (p.x + cloud.width - px_offsets_[new_y]) % cloud.width; 
+			new_x = (p.x + cloud.width - px_offsets_[new_y]) % cloud.width;
 
 			pcl::PointXYZ pi_t = cloud.points[new_y * cloud.width + new_x];
 			if (getDistance(pi_t) < min_dist && getDistance(pi_t) > min_manhole_robot_distance_ && std::abs(getDistance(pi_t) - min_dist) > 0.4)
 			{
 				pi = pi_t;
 				min_dist = getDistance(pi_t);
-				p_sel_x = p.x; 
+				p_sel_x = p.x;
 				p_sel_y = std::min(p.y + slack_, (int)cloud.height - 1);
 			}
 			new_y =  std::max(p.y - slack_, 0);
@@ -375,7 +368,7 @@ void ManholeDetector::filterContours(std::vector<std::vector<cv::Point>> &closed
 				min_dist = getDistance(pi_t);
 				p_sel_x = p.x;
 				p_sel_y =  std::max(p.y - slack_, 0);
-				
+
 			}
 			new_y =  p.y;
 			new_x = (std::min(p.x + slack_, (int)cloud.width - 1) + cloud.width - px_offsets_[new_y]) % cloud.width;
@@ -444,6 +437,8 @@ void ManholeDetector::filterContours(std::vector<std::vector<cv::Point>> &closed
 				p_sel_y = std::min(p.y + slack_, (int)cloud.height - 1);
 			}
 
+			// Harmonic represents missing returns with non-finite coordinates.
+			if (!std::isfinite(pi.x) || !std::isfinite(pi.y) || !std::isfinite(pi.z)) continue;
 			Eigen::Vector4d pv(pi.x, pi.y, pi.z, getDistance(pi));
 			contour_pts.push_back(pv);
 			// contour_centroid += pv.head(3);
@@ -495,7 +490,7 @@ void ManholeDetector::filterContours(std::vector<std::vector<cv::Point>> &closed
 		dt = std::chrono::duration<double, std::milli>(t2 - t1).count();
 		total_plane_seg_time += dt;
 
-		if(!success) 
+		if(!success)
 		{
 			continue;
 		}
@@ -509,7 +504,7 @@ void ManholeDetector::filterContours(std::vector<std::vector<cv::Point>> &closed
 
 		Eigen::Quaterniond quat = Eigen::Quaterniond::FromTwoVectors(Eigen::Vector3d(1.0, 0.0, 0.0), plane_normal);
 
-		geometry_msgs::PoseStamped plane_normal_msg, plane_normal_msg_W;
+		geometry_msgs::msg::PoseStamped plane_normal_msg, plane_normal_msg_W;
 		plane_normal_msg.pose.position.x = plane_normal.x();
 		plane_normal_msg.pose.position.y = plane_normal.y();
 		plane_normal_msg.pose.position.z = plane_normal.z();
@@ -517,7 +512,7 @@ void ManholeDetector::filterContours(std::vector<std::vector<cv::Point>> &closed
 		plane_normal_msg.pose.orientation.y = 0.0;
 		plane_normal_msg.pose.orientation.z = 0.0;
 		plane_normal_msg.pose.orientation.w = 1.0;
-		geometry_msgs::TransformStamped R_W_sensor = T_W_sensor;
+		geometry_msgs::msg::TransformStamped R_W_sensor = T_W_sensor;
 		R_W_sensor.transform.translation.x = 0.0;
 		R_W_sensor.transform.translation.y = 0.0;
 		R_W_sensor.transform.translation.z = 0.0;
@@ -554,11 +549,11 @@ void ManholeDetector::filterContours(std::vector<std::vector<cv::Point>> &closed
 
 		contour_centroid /= inlier_cloud->points.size();
 
-		if(contour_centroid.norm() < min_manhole_robot_distance_) 
+		if(contour_centroid.norm() < min_manhole_robot_distance_)
 		{
 			continue;
 		}
-		
+
 
 		pcl::CropBox<pcl::PointXYZ> crop_box_filter(true);
 		pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_ptr(new pcl::PointCloud<pcl::PointXYZ>);
@@ -586,8 +581,8 @@ void ManholeDetector::filterContours(std::vector<std::vector<cv::Point>> &closed
 
 
 		pcl::PointCloud<pcl::PointXYZ>::Ptr inlier_cloud_plane(new pcl::PointCloud<pcl::PointXYZ>);
-		
-		geometry_msgs::PoseStamped centroid;
+
+		geometry_msgs::msg::PoseStamped centroid;
 		centroid.pose.position.x = contour_centroid.x();
 		centroid.pose.position.y = contour_centroid.y();
 		centroid.pose.position.z = contour_centroid.z();
@@ -597,14 +592,14 @@ void ManholeDetector::filterContours(std::vector<std::vector<cv::Point>> &closed
 		centroid.pose.orientation.z = quat.z();
 		centroid.header.frame_id = cloud.header.frame_id;
 		// centroid.header.stamp = ros::Time() cloud.header.stamp;
-		pcl_conversions::fromPCL(cloud.header.stamp, centroid.header.stamp);
+		centroid.header.stamp = in_cloud.header.stamp;
 
 		Eigen::Vector3d bounding_box = (max - min);
 		pcl::PointCloud<pcl::PointXYZ>::Ptr detection_cloud(new pcl::PointCloud<pcl::PointXYZ>);
 
 		if ((bounding_box.array() > manhole_bounding_box_size_min_.array()).all() && (bounding_box.array() < manhole_bounding_box_size_max_.array()).all())
 		{
-			geometry_msgs::PoseStamped centroid_W;
+			geometry_msgs::msg::PoseStamped centroid_W;
 			tf2::doTransform(centroid, centroid_W, T_W_sensor);
 			// tf_buffer_.transform(centroid, centroid_W, "world", ros::Duration(0));
 			*detection_cloud += *inlier_cloud;
@@ -620,13 +615,13 @@ void ManholeDetector::filterContours(std::vector<std::vector<cv::Point>> &closed
 
 			// centroids.poses.push_back(centroid.pose);
 			centroids.poses.push_back(centroid_W.pose);
-			pub_contour_centroid_.publish(centroids);
+			pub_contour_centroid_->publish(centroids);
 
 			if((manhole_pos - Eigen::Vector3d(centroid_W.pose.position.x, centroid_W.pose.position.y, centroid_W.pose.position.z)).norm() <= 0.4)
 			{
-				nav_msgs::Odometry detection_odom;
+				nav_msgs::msg::Odometry detection_odom;
 				detection_odom = current_odom_;
-				pub_detection_odom_.publish(detection_odom);
+				pub_detection_odom_->publish(detection_odom);
 			}
 		}
 
@@ -662,8 +657,8 @@ void ManholeDetector::filterContours(std::vector<std::vector<cv::Point>> &closed
 		}
 		if (closest_manhole_id >= 0) // Part of an existing manhole
 		{
-			// if (!manhole_detections_[closest_manhole_id].seen_sufficiently || 
-			// 	(manhole_detections_[closest_manhole_id].seen_sufficiently && 
+			// if (!manhole_detections_[closest_manhole_id].seen_sufficiently ||
+			// 	(manhole_detections_[closest_manhole_id].seen_sufficiently &&
 			// 		manhole_detections_[closest_manhole_id].detections.size() < min_detection_to_be_permenant_*5))
 			manhole_detections_[closest_manhole_id].detection_buffer.insert(manhole_detections_[closest_manhole_id].detection_buffer.begin(), 1);
 			manhole_detections_[closest_manhole_id].detections.push_back(Eigen::Vector4d(det.first(0), det.first(1), det.first(2), det.second));
@@ -800,34 +795,36 @@ void ManholeDetector::filterContours(std::vector<std::vector<cv::Point>> &closed
 
 	manhole_detections_ = detections_copy;
 
-	planner_msgs::MultipleOpeningDetections detection_message;
+	planner_msgs::msg::MultipleOpeningDetections detection_message;
 	// std::cout << "Publishing detections:\n";
 	for (int i = 0; i < new_stable_detections.size(); ++i)
 	{
-		planner_msgs::OpeningDetection det;
+		planner_msgs::msg::OpeningDetection det;
 		det.id = new_stable_detections[i].id;
 
-		tf::Quaternion quat;
+		tf2::Quaternion quat;
 		quat.setEuler(0.0, 0.0, new_stable_detections[i].mean_yaw);
-		tf::Vector3 origin(new_stable_detections[i].mean_pos[0], new_stable_detections[i].mean_pos[1], new_stable_detections[i].mean_pos[2]);
-		tf::Pose poseTF(quat, origin);
-		geometry_msgs::Pose pose;
-		tf::poseTFToMsg(poseTF, pose);
+		tf2::Vector3 origin(new_stable_detections[i].mean_pos[0], new_stable_detections[i].mean_pos[1], new_stable_detections[i].mean_pos[2]);
+
+		geometry_msgs::msg::Pose pose;
+		pose.position.x = origin.x(); pose.position.y = origin.y(); pose.position.z = origin.z();
+		pose.orientation = tf2::toMsg(quat);
 		det.pose = pose;
 		detection_message.multiple_detections.push_back(det);
 	}
 
-	geometry_msgs::PoseArray stable_detections;
+	geometry_msgs::msg::PoseArray stable_detections;
+	stable_detections.header.stamp = in_cloud.header.stamp;
 	stable_detections.header.frame_id = "world";
-	planner_msgs::MultipleOpeningDetections stable_detections_msg;
+	planner_msgs::msg::MultipleOpeningDetections stable_detections_msg;
 	// std::cout << "Vis: " << std::endl;
 	for (auto det : manhole_detections_)
 	{
 		if (det.seen_sufficiently)
 		{
-			planner_msgs::OpeningDetection det_msg;
+			planner_msgs::msg::OpeningDetection det_msg;
 			det_msg.id = det.id;
-			geometry_msgs::Pose pose;
+			geometry_msgs::msg::Pose pose;
 			pose.position.x = det.mean_pos.x();
 			pose.position.y = det.mean_pos.y();
 			pose.position.z = det.mean_pos.z();
@@ -845,19 +842,19 @@ void ManholeDetector::filterContours(std::vector<std::vector<cv::Point>> &closed
 	}
 
 	// std::cout << "------------" << std::endl;
-	pub_detections_vis_.publish(stable_detections);
-	pub_detections_.publish(stable_detections_msg);
-	
+	pub_detections_vis_->publish(stable_detections);
+	pub_detections_->publish(stable_detections_msg);
+
 		if(!first_detection_ && !stable_detections.poses.empty()) {
 		first_detection_ = true;
 		first_mh_location_ << stable_detections.poses[0].position.x, stable_detections.poses[0].position.y, stable_detections.poses[0].position.z;
-		ROS_ERROR("First MH: %f, %f, %f: ", stable_detections.poses[0].position.x, stable_detections.poses[0].position.y, stable_detections.poses[0].position.z);
+		RCLCPP_INFO(get_logger(), "First MH: %f, %f, %f: ", stable_detections.poses[0].position.x, stable_detections.poses[0].position.y, stable_detections.poses[0].position.z);
 	}
 
 	if(first_detection_)
 	{
 		bool det_success = false;
-		for(auto c : centroids.poses) 
+		for(auto c : centroids.poses)
 		{
 			Eigen::Vector3d det(c.position.x, c.position.y, c.position.z);
 			if((first_mh_location_ - det).norm() < 1.0)
@@ -866,40 +863,40 @@ void ManholeDetector::filterContours(std::vector<std::vector<cv::Point>> &closed
 				break;
 			}
 		}
-		geometry_msgs::PoseArray dummy_pose;
+		geometry_msgs::msg::PoseArray dummy_pose;
 		dummy_pose.header = in_cloud.header;
 		if(det_success)
 		{
-			geometry_msgs::Pose p;
+			geometry_msgs::msg::Pose p;
 			// p.position.x = 1.0;
 			// dummy_pose.poses.push_back(p);
-			geometry_msgs::PoseStamped ps, psw;
+			geometry_msgs::msg::PoseStamped ps, psw;
 			ps.pose.orientation.w = 1.0;
 			tf2::doTransform(ps, psw, T_W_sensor);
 			detection_attempt_poses_.poses.push_back(psw.pose);
 		}
 		else
 		{
-			// geometry_msgs::Pose p;
+			// geometry_msgs::msg::Pose p;
 			// p.position.x = -1.0;
 			// dummy_pose.poses.push_back(p);
 		}
 		detection_attempt_poses_.header.frame_id = "world";
-		pub_processed_cloud_.publish(detection_attempt_poses_);
+		pub_processed_cloud_->publish(detection_attempt_poses_);
 	}
 
-	sensor_msgs::PointCloud2 cloud_msg;
+	sensor_msgs::msg::PointCloud2 cloud_msg;
 	all_contours_pcl->header.frame_id = cloud.header.frame_id;
 	pcl::toROSMsg(*all_contours_pcl_intensity, cloud_msg);
 	cloud_msg.header.frame_id = cloud.header.frame_id;
-	
-	pub_contour_pcl_.publish(cloud_msg);
+
+	pub_contour_pcl_->publish(cloud_msg);
 }
 
 void ManholeDetector::reEvaluate(int id) {
 	ManholeDetection test_det;
 	test_det.id = id;
-	auto it = std::find_if(manhole_detections_.begin(), manhole_detections_.end(), 
+	auto it = std::find_if(manhole_detections_.begin(), manhole_detections_.end(),
 						[&test_det](const ManholeDetection& x) { return x.id == test_det.id;});
 	if(it != manhole_detections_.end()) {
 		it->seen_sufficiently = false;
@@ -909,118 +906,38 @@ void ManholeDetector::reEvaluate(int id) {
 
 bool ManholeDetector::loadParams()
 {
-	std::string ns = ros::this_node::getName();
-	ROS_INFO("Loading: %s", ns.c_str());
-
-	std::string param_name;
-
-	param_name = ns + "/cluster_radius";
-	nh_.param<double>(param_name, cluster_radius_, 2.0);
-	std::cout << "cluster_radius: " << cluster_radius_ << std::endl;
-
-	param_name = ns + "/canny_low_thres";
-	nh_.param<int>(param_name, canny_low_thres_, 20);
-	std::cout << "canny_low_thres: " << canny_low_thres_ << std::endl;
-
-	param_name = ns + "/slack";
-	nh_.param<int>(param_name, slack_, 2);
-	std::cout << "slack: " << slack_ << std::endl;
-
-	param_name = ns + "/col_offset";
-	nh_.param<int>(param_name, col_offset_, 20);
-	std::cout << "col_offset: " << col_offset_ << std::endl;
-
-	param_name = ns + "/row_offset";
-	nh_.param<int>(param_name, row_offset_, 10);
-	std::cout << "row_offset: " << row_offset_ << std::endl;
-
-	param_name = ns + "/buffer_size";
-	nh_.param<int>(param_name, buffer_size_, 10);
-	std::cout << "buffer_size: " << buffer_size_ << std::endl;
-
-	param_name = ns + "/min_detection_to_be_permenant";
-	nh_.param<int>(param_name, min_detection_to_be_permenant_, 4);
-	std::cout << "min_detection_to_be_permenant: " << min_detection_to_be_permenant_ << std::endl;
-
-	param_name = ns + "/min_manhole_robot_distance";
-	nh_.param<double>(param_name, min_manhole_robot_distance_, 0.3);
-	std::cout << "min_manhole_robot_distance: " << min_manhole_robot_distance_ << std::endl;
-
-	param_name = ns + "/max_normal_pitch";
-	nh_.param<double>(param_name, max_normal_pitch_, 0.78);
-	std::cout << "max_normal_pitch: " << max_normal_pitch_ << std::endl;
-
-	param_name = ns + "/crop_out_rows";
-	nh_.param<bool>(param_name, crop_out_rows_, false);
-	std::cout << "crop_out_rows: " << crop_out_rows_ << std::endl;
-
-	param_name = ns + "/max_points_inside_mh";
-	nh_.param<int>(param_name, max_points_inside_mh_, 2);
-	std::cout << "max_points_inside_mh: " << max_points_inside_mh_ << std::endl;
-
-	param_name = ns + "/use_px_offsets";
-	nh_.param<bool>(param_name, use_px_offsets_, false);
-	std::cout << "use_px_offsets: " << use_px_offsets_ << std::endl;
-
-	param_name = ns + "/num_laser_beams";
-	nh_.param<int>(param_name, num_laser_beams_, 64);
-	std::cout << "num_laser_beams: " << num_laser_beams_ << std::endl;
-
-	std::vector<double> param_val;
-	param_name = ns + "/manhole_bounding_box_size_min";
-	if ((!ros::param::get(param_name, param_val)) || (param_val.size() != 3))
-	{
-		manhole_bounding_box_size_min_ << 0.0, 0.5, 0.7;
-	}
-	else
-	{
-		manhole_bounding_box_size_min_ << param_val[0], param_val[1], param_val[2];
-	}
-
-	param_val.clear();
-	param_name = ns + "/mh_centroid_bbox";
-	if ((!ros::param::get(param_name, param_val)) || (param_val.size() != 3))
-	{
-		mh_centroid_bbox_ << 1.0, 0.3, 0.3;
-	}
-	else
-	{
-		mh_centroid_bbox_ << param_val[0], param_val[1], param_val[2];
-	}
-
-	param_val.clear();
-	param_name = ns + "/manhole_bounding_box_size_max";
-	if ((!ros::param::get(param_name, param_val)) || (param_val.size() != 3))
-	{
-		manhole_bounding_box_size_max_ << 0.6, 0.9, 1.1;
-	}
-	else
-	{
-		manhole_bounding_box_size_max_ << param_val[0], param_val[1], param_val[2];
-	}
-
-	std::vector<int> param_val_int;
-	param_name = ns + "/px_offsets";
-	if (use_px_offsets_ && (ros::param::get(param_name, param_val_int)) && (param_val_int.size() == 64))
-	{
-		px_offsets_ = param_val_int;
-	}
-	else
-	{
-		px_offsets_ = std::vector<int>(num_laser_beams_,0);
-	}
-
-	// std::vector<int> param_val_int;
-	param_name = ns + "/indices_to_crop";
-	if ((!ros::param::get(param_name, param_val_int)) || (param_val_int.size() != 2))
-	{
-		indices_to_crop_ << 0, 0;
-	}
-	else
-	{
-		indices_to_crop_ << param_val_int[0], param_val_int[1];
-	}
-	return true;
+    cluster_radius_ = declare_parameter<double>("cluster_radius", 2.0);
+    canny_low_thres_ = declare_parameter<int>("canny_low_thres", 20);
+    slack_ = declare_parameter<int>("slack", 2);
+    col_offset_ = declare_parameter<int>("col_offset", 20);
+    row_offset_ = declare_parameter<int>("row_offset", 10);
+    buffer_size_ = declare_parameter<int>("buffer_size", 10);
+    min_detection_to_be_permenant_ = declare_parameter<int>("min_detection_to_be_permenant", 4);
+    min_manhole_robot_distance_ = declare_parameter<double>("min_manhole_robot_distance", 0.3);
+    max_normal_pitch_ = declare_parameter<double>("max_normal_pitch", 0.78);
+    crop_out_rows_ = declare_parameter<bool>("crop_out_rows", false);
+    max_points_inside_mh_ = declare_parameter<int>("max_points_inside_mh", 2);
+    use_px_offsets_ = declare_parameter<bool>("use_px_offsets", false);
+    num_laser_beams_ = declare_parameter<int>("num_laser_beams", 64);
+    auto vector3 = [this](const char* name, std::vector<double> defaults) {
+        auto v = declare_parameter<std::vector<double>>(name, defaults);
+        if (v.size() != 3) throw std::invalid_argument(name);
+        return Eigen::Vector3d(v[0], v[1], v[2]);
+    };
+    manhole_bounding_box_size_min_ = vector3("manhole_bounding_box_size_min", {0., .5, .7});
+    manhole_bounding_box_size_max_ = vector3("manhole_bounding_box_size_max", {.6, .9, 1.1});
+    mh_centroid_bbox_ = vector3("mh_centroid_bbox", {1., .3, .3});
+    const auto crop = declare_parameter<std::vector<int64_t>>("indices_to_crop", {0, 0});
+    if (crop.size() != 2 || crop[0] < 0 || crop[1] < crop[0] || crop[1] >= num_laser_beams_ ||
+        num_laser_beams_ < 2 || num_laser_beams_ > 65536 || slack_ < 0 || buffer_size_ < 1) return false;
+    indices_to_crop_ << crop[0], crop[1];
+    const auto offsets = declare_parameter<std::vector<int64_t>>("px_offsets", std::vector<int64_t>{});
+    px_offsets_.assign(num_laser_beams_, 0);
+    if (use_px_offsets_) {
+        if (offsets.size() != px_offsets_.size()) return false;
+        px_offsets_.assign(offsets.begin(), offsets.end());
+    }
+    return true;
 }
 
 bool ManholeDetector::getStableManholes(std::vector<ManholeDetection> &detections)
@@ -1043,7 +960,7 @@ bool ManholeDetector::getStableManholes(std::vector<ManholeDetection> &detection
 	return true;
 }
 
-void ManholeDetector::odomCallback(const nav_msgs::Odometry &odom)
+void ManholeDetector::odomCallback(const nav_msgs::msg::Odometry &odom)
 {
 	current_odom_ = odom;
 }
